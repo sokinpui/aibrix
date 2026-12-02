@@ -8,7 +8,7 @@ metadata:
     model.aibrix.ai/port: "8000"
     model.aibrix.ai/kv-events-enabled: "true"
 spec:
-  replicas: 1
+  replicas: 3
   selector:
     matchLabels:
       model.aibrix.ai/name: qwen3-8b
@@ -27,6 +27,13 @@ spec:
         - name: vllm-openai
           image: aibrix/vllm-mock:nightly
           imagePullPolicy: IfNotPresent
+          env:
+            - name: MODEL_NAME
+              value: "qwen3-8b"
+            - name: MOCK_PREFIX_CACHE_ENABLED
+              value: "true"
+            - name: MOCK_PREFIX_CACHE_BLOCK_SIZE
+              value: "128"
           ports:
             - containerPort: 8000
               protocol: TCP

@@ -11,6 +11,17 @@ spec:
         - path:
             type: PathPrefix
             value: /v1/chat/completions
+          headers:
+            - type: Exact
+              name: x-selected-model
+              value: qwen3-8b
+        - path:
+            type: PathPrefix
+            value: /v1/chat/completions
+          headers:
+            - type: Exact
+              name: model
+              value: qwen3-8b
       backendRefs:
         - name: qwen3-8b
           namespace: default
@@ -29,6 +40,17 @@ spec:
         - path:
             type: PathPrefix
             value: /v1/chat/completions
+          headers:
+            - type: Exact
+              name: x-selected-model
+              value: llama3-8b-instruct
+        - path:
+            type: PathPrefix
+            value: /v1/chat/completions
+          headers:
+            - type: Exact
+              name: model
+              value: llama3-8b-instruct
       backendRefs:
         - name: llama3-8b-instruct
           namespace: default

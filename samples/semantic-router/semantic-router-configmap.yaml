@@ -27,6 +27,7 @@ data:
         # is selected. Reorder decisions or assign distinct priorities to control
         # tie-breaking explicitly.
         strategy: priority
+        clear_route_cache: true
       services:
         api:
           batch_classification:
@@ -87,7 +88,7 @@ data:
         response_cache:
           backend_type: memory
           embedding_model: mmbert
-          enabled: true
+          enabled: false
           eviction_policy: fifo
           max_entries: 1000
           similarity_threshold: 0.8
@@ -176,7 +177,7 @@ data:
         name: psychology_decision
         plugins:
         - configuration:
-            enabled: true
+            enabled: false
             similarity_threshold: 0.92
           type: response_cache
         - configuration:
@@ -261,7 +262,7 @@ data:
         name: other_decision
         plugins:
         - configuration:
-            enabled: true
+            enabled: false
             similarity_threshold: 0.75
           type: response_cache
         - configuration:
@@ -283,7 +284,7 @@ data:
         name: health_decision
         plugins:
         - configuration:
-            enabled: true
+            enabled: false
             similarity_threshold: 0.95
           type: response_cache
         - configuration:

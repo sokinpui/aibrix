@@ -1,8 +1,10 @@
 from flask import Flask, request, Response, jsonify, make_response, g
 from flask_httpauth import HTTPTokenAuth
+from collections import OrderedDict
 from functools import wraps
 from werkzeug import serving
 import base64
+import hashlib
 import random
 import re
 import logging
@@ -104,11 +106,22 @@ MOCK_OVERLOAD_PENALTY_SECONDS = float(
     os.getenv("MOCK_OVERLOAD_PENALTY_SECONDS", "0.08")
 )
 MOCK_LATENCY_JITTER_SECONDS = float(os.getenv("MOCK_LATENCY_JITTER_SECONDS", "0.01"))
+MOCK_PREFIX_CACHE_ENABLED = os.getenv(
+    "MOCK_PREFIX_CACHE_ENABLED", "false"
+).lower() in ("true", "1", "yes")
+MOCK_PREFIX_CACHE_BLOCK_SIZE = max(
+    int(os.getenv("MOCK_PREFIX_CACHE_BLOCK_SIZE", "128")), 1
+)
+MOCK_PREFIX_CACHE_MAX_BLOCKS = max(
+    int(os.getenv("MOCK_PREFIX_CACHE_MAX_BLOCKS", "4096")), 1
+)
 
 _mock_capacity_lock = threading.Lock()
 _mock_capacity_inflight = 0
 _mock_capacity_max_inflight = 0
 _mock_capacity_requests = 0
+_mock_prefix_cache_lock = threading.Lock()
+_mock_prefix_cache: OrderedDict[str, bool] = OrderedDict()
 
 # Async video jobs deliberately live in one mock process only. The gateway E2E
 # suite runs several mock replicas, so status/content/delete requests succeed
@@ -264,9 +277,67 @@ class MockLatencySample:
     capacity: int
     overload: int
     request_index: int
+    prefix_hit_ratio: float = 0.0
+    cached_input_tokens: int = 0
+    uncached_input_tokens: int = 0
 
 
-def _begin_capacity_aware_request(input_tokens, output_tokens):
+def _extract_prompt_text_for_cache(payload):
+    if not isinstance(payload, dict):
+        return ""
+    prompt = payload.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return ""
+    parts = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(block.get("text", ""))
+    return "\n".join(parts)
+
+
+def _compute_prefix_hit_ratio(payload):
+    if not MOCK_PREFIX_CACHE_ENABLED:
+        return 0.0
+    text = _extract_prompt_text_for_cache(payload)
+    if len(text) < MOCK_PREFIX_CACHE_BLOCK_SIZE:
+        return 0.0
+    block_size = MOCK_PREFIX_CACHE_BLOCK_SIZE
+    total_blocks = len(text) // block_size
+    if total_blocks == 0:
+        return 0.0
+    hashes = []
+    prev_digest = b""
+    for idx in range(total_blocks):
+        chunk = text[idx * block_size : (idx + 1) * block_size].encode("utf-8")
+        prev_digest = hashlib.sha256(prev_digest + chunk).digest()
+        hashes.append(prev_digest.hex())
+    with _mock_prefix_cache_lock:
+        matched_blocks = 0
+        for h in hashes:
+            if h in _mock_prefix_cache:
+                _mock_prefix_cache.move_to_end(h)
+                matched_blocks += 1
+            else:
+                break
+        for h in hashes:
+            _mock_prefix_cache[h] = True
+            _mock_prefix_cache.move_to_end(h)
+            if len(_mock_prefix_cache) > MOCK_PREFIX_CACHE_MAX_BLOCKS:
+                _mock_prefix_cache.popitem(last=False)
+    return matched_blocks / total_blocks
+
+
+def _begin_capacity_aware_request(input_tokens, output_tokens, prefix_hit_ratio=0.0):
     """Return a latency sample and reserve one mock worker slot.
 
     The model is intentionally simple but captures the core behavior needed by
@@ -277,11 +348,12 @@ def _begin_capacity_aware_request(input_tokens, output_tokens):
     global _mock_capacity_requests
 
     input_token_count = max(int(input_tokens or 0), 0)
+    clamped_hit_ratio = min(max(float(prefix_hit_ratio or 0.0), 0.0), 1.0)
+    cached_tokens = int(round(input_token_count * clamped_hit_ratio))
+    uncached_tokens = max(input_token_count - cached_tokens, 0)
     output_token_count = max(int(output_tokens or 0), 0)
     capacity = max(MOCK_SERVER_CAPACITY, 1)
-    prompt_latency = (
-        input_token_count / 1000.0
-    ) * MOCK_PREFILL_SECONDS_PER_1K_TOKENS
+    prompt_latency = (uncached_tokens / 1000.0) * MOCK_PREFILL_SECONDS_PER_1K_TOKENS
     decode_latency = output_token_count * MOCK_DECODE_SECONDS_PER_TOKEN
     jitter = (
         random.uniform(0.0, MOCK_LATENCY_JITTER_SECONDS)
@@ -313,6 +385,9 @@ def _begin_capacity_aware_request(input_tokens, output_tokens):
         capacity=capacity,
         overload=overload,
         request_index=request_index,
+        prefix_hit_ratio=clamped_hit_ratio,
+        cached_input_tokens=cached_tokens,
+        uncached_input_tokens=uncached_tokens,
     )
 
 
@@ -325,7 +400,7 @@ def _end_capacity_aware_request():
 def _capacity_metrics(sample):
     if sample is None:
         return None
-    return {
+    data = {
         "time_to_first_token_seconds": round(sample.ttft_seconds, 6),
         "time_per_output_token_seconds": round(sample.tpot_seconds, 6),
         "mock_latency_seconds": round(sample.latency_seconds, 6),
@@ -336,13 +411,31 @@ def _capacity_metrics(sample):
         "mock_request_index": sample.request_index,
         "mock_pod": POD_NAME,
     }
+    if MOCK_PREFIX_CACHE_ENABLED:
+        data["mock_prefix_hit_ratio"] = round(sample.prefix_hit_ratio, 4)
+        data["mock_cached_input_tokens"] = sample.cached_input_tokens
+        data["mock_uncached_input_tokens"] = sample.uncached_input_tokens
+    return data
 
 
-def _sleep_for_mock_latency(started_at, simulated_latency, input_tokens, output_tokens):
+def _attach_mock_routing_headers(response, sample):
+    response.headers["x-mock-pod"] = POD_NAME
+    if sample is not None and MOCK_PREFIX_CACHE_ENABLED:
+        response.headers["x-mock-prefix-hit-ratio"] = f"{sample.prefix_hit_ratio:.4f}"
+        response.headers["x-mock-cached-tokens"] = str(sample.cached_input_tokens)
+        response.headers["x-mock-uncached-tokens"] = str(sample.uncached_input_tokens)
+    return response
+
+
+def _sleep_for_mock_latency(
+    started_at, simulated_latency, input_tokens, output_tokens, prefix_hit_ratio=0.0
+):
     sample = None
     try:
         if MOCK_CAPACITY_AWARE_LATENCY:
-            sample = _begin_capacity_aware_request(input_tokens, output_tokens)
+            sample = _begin_capacity_aware_request(
+                input_tokens, output_tokens, prefix_hit_ratio=prefix_hit_ratio
+            )
             _sleep_for_request_latency(started_at, sample.latency_seconds)
         else:
             _sleep_for_request_latency(started_at, simulated_latency)
@@ -350,6 +443,14 @@ def _sleep_for_mock_latency(started_at, simulated_latency, input_tokens, output_
     finally:
         if sample is not None:
             _end_capacity_aware_request()
+
+
+def _reserve_stream_latency(input_tokens, output_tokens, prefix_hit_ratio=0.0):
+    if not MOCK_CAPACITY_AWARE_LATENCY:
+        return None
+    return _begin_capacity_aware_request(
+        input_tokens, output_tokens, prefix_hit_ratio=prefix_hit_ratio
+    )
 
 
 def read_configs(file_path):
@@ -1141,25 +1242,57 @@ def completion():
                 )
             )
 
-        latency_sample = _sleep_for_mock_latency(
-            start, latency, input_tokens, output_tokens
-        )
-
+        prefix_hit_ratio = _compute_prefix_hit_ratio(request.json)
         simulated_text = simulated_message(model)
 
         if stream:
+            latency_sample = _reserve_stream_latency(
+                input_tokens, output_tokens, prefix_hit_ratio=prefix_hit_ratio
+            )
+            ttft_target = latency_sample.ttft_seconds if latency_sample is not None else latency
 
             def generate():
-                completion_id = "cmpl-" + "".join(
-                    random.choices(
-                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                        k=20,
+                try:
+                    _sleep_for_request_latency(start, ttft_target)
+                    completion_id = "cmpl-" + "".join(
+                        random.choices(
+                            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                            k=20,
+                        )
                     )
-                )
-                full_text = simulated_text
-                words = full_text.split()
-                for i, word in enumerate(words):
-                    chunk = {
+                    full_text = simulated_text
+                    words = full_text.split()
+                    decode_budget = (
+                        max(latency_sample.latency_seconds - latency_sample.ttft_seconds, 0.0)
+                        if latency_sample is not None
+                        else None
+                    )
+                    per_word_sleep = (
+                        decode_budget / max(len(words) - 1, 1)
+                        if decode_budget is not None
+                        else 0.05
+                    )
+                    for i, word in enumerate(words):
+                        if i > 0 and per_word_sleep > 0:
+                            time.sleep(per_word_sleep)
+                        chunk = {
+                            "id": completion_id,
+                            "object": "text_completion",
+                            "created": int(arrived_at),
+                            "model": model,
+                            "system_fingerprint": "fp_44709d6fcb",
+                            "choices": [
+                                {
+                                    "text": word + (" " if i < len(words) - 1 else ""),
+                                    "index": 0,
+                                    "logprobs": None,
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n"
+
+                    final_chunk = {
                         "id": completion_id,
                         "object": "text_completion",
                         "created": int(arrived_at),
@@ -1167,43 +1300,29 @@ def completion():
                         "system_fingerprint": "fp_44709d6fcb",
                         "choices": [
                             {
-                                "text": word + (" " if i < len(words) - 1 else ""),
+                                "text": "",
                                 "index": 0,
                                 "logprobs": None,
-                                "finish_reason": None,
+                                "finish_reason": "length",
                             }
                         ],
+                        "usage": {
+                            "prompt_tokens": input_tokens,
+                            "completion_tokens": output_tokens,
+                            "total_tokens": input_tokens + output_tokens,
+                        },
                     }
-                    yield f"data: {json.dumps(chunk)}\n\n"
-                    time.sleep(0.05)
-
-                final_chunk = {
-                    "id": completion_id,
-                    "object": "text_completion",
-                    "created": int(arrived_at),
-                    "model": model,
-                    "system_fingerprint": "fp_44709d6fcb",
-                    "choices": [
-                        {
-                            "text": "",
-                            "index": 0,
-                            "logprobs": None,
-                            "finish_reason": "length",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": input_tokens,
-                        "completion_tokens": output_tokens,
-                        "total_tokens": input_tokens + output_tokens,
-                    },
-                }
-                yield f"data: {json.dumps(final_chunk)}\n\n"
-                time.sleep(0.01)  # Small delay to ensure data is flushed
-                yield "data: [DONE]\n\n"
+                    yield f"data: {json.dumps(final_chunk)}\n\n"
+                    time.sleep(0.01)  # Small delay to ensure data is flushed
+                    yield "data: [DONE]\n\n"
+                finally:
+                    if latency_sample is not None:
+                        _end_capacity_aware_request()
 
             response = Response(generate(), mimetype="text/event-stream")
             response.headers['Cache-Control'] = 'no-cache'
             response.headers['X-Accel-Buffering'] = 'no'
+            _attach_mock_routing_headers(response, latency_sample)
             _log_mock_exchange(
                 "/v1/completions",
                 request.json,
@@ -1222,6 +1341,9 @@ def completion():
             )
             return response
         else:
+            latency_sample = _sleep_for_mock_latency(
+                start, latency, input_tokens, output_tokens, prefix_hit_ratio=prefix_hit_ratio
+            )
             response = {
                 "id": "cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7",
                 "object": "text_completion",
@@ -1250,7 +1372,7 @@ def completion():
                 _apply_pd_prefill_fields(response, request.json, input_tokens)
 
             _log_mock_exchange("/v1/completions", request.json, response)
-            return jsonify(response), 200
+            return _attach_mock_routing_headers(make_response(jsonify(response), 200), latency_sample)
     except Exception as e:
         err = {
             "error": {
@@ -1320,45 +1442,27 @@ def chat_completions():
                 )
             )
 
-        latency_sample = _sleep_for_mock_latency(
-            start, latency, input_tokens, output_tokens
-        )
-
+        prefix_hit_ratio = _compute_prefix_hit_ratio(request.json)
         simulated_text = simulated_message(model, prefix="\n\n")
 
         if stream:
+            latency_sample = _reserve_stream_latency(
+                input_tokens, output_tokens, prefix_hit_ratio=prefix_hit_ratio
+            )
+            ttft_target = latency_sample.ttft_seconds if latency_sample is not None else latency
 
             def generate():
-                completion_id = "chatcmpl-" + "".join(
-                    random.choices(
-                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                        k=20,
+                try:
+                    _sleep_for_request_latency(start, ttft_target)
+                    completion_id = "chatcmpl-" + "".join(
+                        random.choices(
+                            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                            k=20,
+                        )
                     )
-                )
 
-                # First chunk with role
-                role_chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": int(arrived_at),
-                    "model": model,
-                    "system_fingerprint": "fp_44709d6fcb",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"role": "assistant"},
-                            "logprobs": None,
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-                yield f"data: {json.dumps(role_chunk)}\n\n"
-
-                # Content chunks
-                full_text = simulated_text
-                words = full_text.split()
-                for i, word in enumerate(words):
-                    chunk = {
+                    # First chunk with role
+                    role_chunk = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": int(arrived_at),
@@ -1367,60 +1471,96 @@ def chat_completions():
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {
-                                    "content": word
-                                    + (" " if i < len(words) - 1 else "")
-                                },
+                                "delta": {"role": "assistant"},
                                 "logprobs": None,
                                 "finish_reason": None,
                             }
                         ],
                     }
-                    yield f"data: {json.dumps(chunk)}\n\n"
-                    time.sleep(0.05)
+                    yield f"data: {json.dumps(role_chunk)}\n\n"
 
-                # Final chunk with finish_reason
-                final_chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": int(arrived_at),
-                    "model": model,
-                    "system_fingerprint": "fp_44709d6fcb",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {},
-                            "logprobs": None,
-                            "finish_reason": "stop",
+                    # Content chunks
+                    full_text = simulated_text
+                    words = full_text.split()
+                    decode_budget = (
+                        max(latency_sample.latency_seconds - latency_sample.ttft_seconds, 0.0)
+                        if latency_sample is not None
+                        else None
+                    )
+                    per_word_sleep = (
+                        decode_budget / max(len(words) - 1, 1)
+                        if decode_budget is not None
+                        else 0.05
+                    )
+                    for i, word in enumerate(words):
+                        if i > 0 and per_word_sleep > 0:
+                            time.sleep(per_word_sleep)
+                        chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": int(arrived_at),
+                            "model": model,
+                            "system_fingerprint": "fp_44709d6fcb",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "content": word
+                                        + (" " if i < len(words) - 1 else "")
+                                    },
+                                    "logprobs": None,
+                                    "finish_reason": None,
+                                }
+                            ],
                         }
-                    ],
-                }
-                yield f"data: {json.dumps(final_chunk)}\n\n"
+                        yield f"data: {json.dumps(chunk)}\n\n"
 
-                # Usage chunk (optional, included when stream_options.include_usage is true)
-                if include_usage:
-                    usage_chunk = {
+                    # Final chunk with finish_reason
+                    final_chunk = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": int(arrived_at),
                         "model": model,
                         "system_fingerprint": "fp_44709d6fcb",
-                        "choices": [],
-                        "usage": {
-                            "prompt_tokens": input_tokens,
-                            "completion_tokens": output_tokens,
-                            "total_tokens": input_tokens + output_tokens,
-                        },
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "logprobs": None,
+                                "finish_reason": "stop",
+                            }
+                        ],
                     }
-                    yield f"data: {json.dumps(usage_chunk)}\n\n"
+                    yield f"data: {json.dumps(final_chunk)}\n\n"
 
-                # Stream termination
-                time.sleep(0.01)  # Small delay to ensure data is flushed
-                yield "data: [DONE]\n\n"
+                    # Usage chunk (optional, included when stream_options.include_usage is true)
+                    if include_usage:
+                        usage_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": int(arrived_at),
+                            "model": model,
+                            "system_fingerprint": "fp_44709d6fcb",
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": input_tokens,
+                                "completion_tokens": output_tokens,
+                                "total_tokens": input_tokens + output_tokens,
+                            },
+                        }
+                        yield f"data: {json.dumps(usage_chunk)}\n\n"
+
+                    # Stream termination
+                    time.sleep(0.01)  # Small delay to ensure data is flushed
+                    yield "data: [DONE]\n\n"
+                finally:
+                    if latency_sample is not None:
+                        _end_capacity_aware_request()
 
             response = Response(generate(), mimetype="text/event-stream")
             response.headers['Cache-Control'] = 'no-cache'
             response.headers['X-Accel-Buffering'] = 'no'
+            _attach_mock_routing_headers(response, latency_sample)
             _log_mock_exchange(
                 "/v1/chat/completions",
                 request.json,
@@ -1439,6 +1579,9 @@ def chat_completions():
             )
             return response
         else:
+            latency_sample = _sleep_for_mock_latency(
+                start, latency, input_tokens, output_tokens, prefix_hit_ratio=prefix_hit_ratio
+            )
             # --- vLLM-Omni: image gen/edit via /v1/chat/completions ---
             if _is_image_request(request.json):
                 time.sleep(0.2)  # simulate diffusion time
@@ -1514,7 +1657,7 @@ def chat_completions():
                 _apply_pd_prefill_fields(response, request.json, input_tokens)
 
             _log_mock_exchange("/v1/chat/completions", request.json, response)
-            return jsonify(response), 200
+            return _attach_mock_routing_headers(make_response(jsonify(response), 200), latency_sample)
     except Exception as e:
         err = {
             "error": {

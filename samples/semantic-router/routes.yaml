@@ -10,9 +10,6 @@ spec:
     - matches:
         - path:
             type: PathPrefix
-            value: /v1/chat/completions
-        - path:
-            type: PathPrefix
             value: /v1/completions
         - path:
             type: PathPrefix
@@ -42,3 +39,4 @@ spec:
         request:
           body: Buffered
         response:
+          body: Streamed
