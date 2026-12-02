@@ -863,6 +863,33 @@ func TestRewriteBodyModel(t *testing.T) {
 	assert.NotContains(t, string(mutated), "virtual-mom")
 	assert.Contains(t, string(mutated), `"content":"hello"`)
 	assert.Empty(t, rewriteBodyModel(nil, "target"))
+
+	t.Run("preserves nested model fields and string braces", func(t *testing.T) {
+		payload := []byte(`{"messages":[{"role":"user","content":"{\"model\":\"nested-keep\",\"brace\":\"}\"}"}],"model":"virtual-mom","stream":true}`)
+		got := string(rewriteBodyModel(payload, "qwen3-8b"))
+		assert.Contains(t, got, `"model":"qwen3-8b"`)
+		assert.Contains(t, got, `\"model\":\"nested-keep\"`)
+		assert.NotContains(t, got, `"virtual-mom"`)
+	})
+
+	t.Run("handles unicode escaped model key", func(t *testing.T) {
+		payload := []byte(`{"\u006dodel":"virtual-mom","messages":[]}`)
+		got := string(rewriteBodyModel(payload, "qwen3-8b"))
+		assert.Contains(t, got, `"\u006dodel":"qwen3-8b"`)
+		assert.NotContains(t, got, "virtual-mom")
+	})
+
+	t.Run("falls back when top-level model is absent", func(t *testing.T) {
+		payload := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+		got := string(rewriteBodyModel(payload, "qwen3-8b"))
+		assert.Contains(t, got, `"model":"qwen3-8b"`)
+		assert.Contains(t, got, `"content":"hi"`)
+	})
+
+	t.Run("returns original bytes on invalid json", func(t *testing.T) {
+		bad := []byte(`{not-json`)
+		assert.Equal(t, bad, rewriteBodyModel(bad, "qwen3-8b"))
+	})
 }
 
 func TestValidateModelAvailabilityReturnsRetryableResponseForSleepingModelClaim(t *testing.T) {

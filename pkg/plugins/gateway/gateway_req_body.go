@@ -17,6 +17,7 @@ limitations under the License.
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -302,6 +303,22 @@ func rewriteBodyModel(body []byte, newModel string) []byte {
 	if len(body) == 0 {
 		return body
 	}
+	valStart, valEnd, ok := findTopLevelModelValueSpan(body)
+	if !ok {
+		return rewriteBodyModelFallback(body, newModel)
+	}
+	modelBytes, err := sonic.Marshal(newModel)
+	if err != nil {
+		return body
+	}
+	mutated := make([]byte, 0, len(body)-(valEnd-valStart)+len(modelBytes))
+	mutated = append(mutated, body[:valStart]...)
+	mutated = append(mutated, modelBytes...)
+	mutated = append(mutated, body[valEnd:]...)
+	return mutated
+}
+
+func rewriteBodyModelFallback(body []byte, newModel string) []byte {
 	var raw map[string]json.RawMessage
 	if err := sonic.Unmarshal(body, &raw); err != nil {
 		return body
@@ -316,6 +333,160 @@ func rewriteBodyModel(body []byte, newModel string) []byte {
 		return body
 	}
 	return mutated
+}
+
+func findTopLevelModelValueSpan(body []byte) (int, int, bool) {
+	i := skipJSONWhitespace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return 0, 0, false
+	}
+	i = skipJSONWhitespace(body, i+1)
+	if i < len(body) && body[i] == '}' {
+		return 0, 0, false
+	}
+
+	var foundStart, foundEnd int
+	var found bool
+
+	for i < len(body) {
+		i = skipJSONWhitespace(body, i)
+		if i >= len(body) || body[i] != '"' {
+			return 0, 0, false
+		}
+		keyStart := i
+		keyEnd, hasEscape, ok := skipJSONString(body, keyStart)
+		if !ok {
+			return 0, 0, false
+		}
+
+		isModel := false
+		if !hasEscape {
+			isModel = string(body[keyStart+1:keyEnd-1]) == "model"
+		} else {
+			var decodedKey string
+			if err := sonic.Unmarshal(body[keyStart:keyEnd], &decodedKey); err != nil {
+				return 0, 0, false
+			}
+			isModel = decodedKey == "model"
+		}
+
+		i = skipJSONWhitespace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return 0, 0, false
+		}
+		valStart := skipJSONWhitespace(body, i+1)
+		valEnd, ok := skipJSONValue(body, valStart)
+		if !ok {
+			return 0, 0, false
+		}
+
+		if isModel {
+			foundStart, foundEnd, found = valStart, valEnd, true
+		}
+
+		i = skipJSONWhitespace(body, valEnd)
+		if i >= len(body) {
+			return 0, 0, false
+		}
+		if body[i] == ',' {
+			i++
+			continue
+		}
+		if body[i] == '}' {
+			if skipJSONWhitespace(body, i+1) != len(body) {
+				return 0, 0, false
+			}
+			return foundStart, foundEnd, found
+		}
+		return 0, 0, false
+	}
+	return 0, 0, false
+}
+
+func skipJSONWhitespace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func skipJSONString(b []byte, start int) (int, bool, bool) {
+	if start >= len(b) || b[start] != '"' {
+		return 0, false, false
+	}
+	pos := start + 1
+	for pos < len(b) {
+		rel := bytes.IndexByte(b[pos:], '"')
+		if rel < 0 {
+			return 0, false, false
+		}
+		quoteIdx := pos + rel
+		bs := 0
+		for k := quoteIdx - 1; k > start && b[k] == '\\'; k-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			hasEscape := bytes.IndexByte(b[start+1:quoteIdx], '\\') >= 0
+			return quoteIdx + 1, hasEscape, true
+		}
+		pos = quoteIdx + 1
+	}
+	return 0, false, false
+}
+
+func skipJSONValue(b []byte, start int) (int, bool) {
+	if start >= len(b) {
+		return 0, false
+	}
+	switch b[start] {
+	case '"':
+		end, _, ok := skipJSONString(b, start)
+		return end, ok
+	case '{', '[':
+		depth := 1
+		i := start + 1
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				end, _, ok := skipJSONString(b, i)
+				if !ok {
+					return 0, false
+				}
+				i = end
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		i := start
+		for i < len(b) {
+			switch b[i] {
+			case ' ', '\t', '\r', '\n', ',', '}', ']':
+				if i == start {
+					return 0, false
+				}
+				return i, true
+			}
+			i++
+		}
+		if i == start {
+			return 0, false
+		}
+		return i, true
+	}
 }
 
 func buildTargetSelectionErrorResponse(routingCtx *types.RoutingContext, requestID, model string, err error) *extProcPb.ProcessingResponse {

@@ -39,16 +39,13 @@ python3 samples/semantic-router/benchmark/benchmark.py run \
 
 ## 3. Run Group B (Native Header + AIBrix `prefix-cache`)
 
-Switch to the Group B ConfigMap and reset pod caches:
+Keep the exact same `semantic-router-configmap.yaml` for a fair comparison, and reset only the backend and AIBrix prefix-cache state before running Group B:
 
 ```bash
-kubectl apply -f samples/semantic-router/semantic-router-configmap-group-b.yaml
-kubectl rollout restart deployment/semantic-router -n vllm-semantic-router-system
 kubectl rollout restart deployment/qwen3-8b -n default
 kubectl rollout restart deployment/llama3-8b-instruct -n default
 kubectl rollout restart deployment/aibrix-gateway-plugins -n aibrix-system
 
-kubectl rollout status deployment/semantic-router -n vllm-semantic-router-system --timeout=180s
 kubectl rollout status deployment/qwen3-8b -n default --timeout=120s
 kubectl rollout status deployment/llama3-8b-instruct -n default --timeout=120s
 kubectl rollout status deployment/aibrix-gateway-plugins -n aibrix-system --timeout=120s
@@ -72,5 +69,19 @@ pip install matplotlib
 python3 samples/semantic-router/benchmark/plot_results.py \
   --group-a samples/semantic-router/benchmark/results_group_a.jsonl \
   --group-b samples/semantic-router/benchmark/results_group_b.jsonl \
+  --output-dir samples/semantic-router/benchmark/figures
+```
+
+## 5. Go Microbenchmark (`rewriteBodyModel` & Header Extraction)
+
+Compare top-level JSON `"model"` span patching (`rewriteBodyModel`) against full `map[string]any` unmarshal/marshal across `1K`–`640K` token payloads:
+
+```bash
+go test -run=^$ -bench='Benchmark(RewriteBodyModel|HandleRequestHeaders_SemanticExtraction)' \
+  -benchmem -count=5 ./pkg/plugins/gateway/ | tee samples/semantic-router/benchmark/go_bench.txt
+
+python3 samples/semantic-router/benchmark/plot_go_bench.py \
+  --input samples/semantic-router/benchmark/go_bench.txt \
+  --json-out samples/semantic-router/benchmark/go_bench.json \
   --output-dir samples/semantic-router/benchmark/figures
 ```
